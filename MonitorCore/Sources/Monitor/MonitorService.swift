@@ -3,7 +3,15 @@ import Combine
 
 let checkInterval: TimeInterval = 1.0
 
+public enum DockReadStatus {
+    case readable
+    case permissionRequired
+    case unavailable
+}
+
 public struct MonitorService {
+    // Actual Dock reads, rather than global Accessibility trust, determine access.
+    public static let dockReadStatus = CurrentValueSubject<DockReadStatus, Never>(.unavailable)
     public static let observerStatus = PassthroughSubject<Bool, Never>()
     private static var observedAppInfos: [String: ObservedAppInfo] = [:]
     private static var timer: Timer?
@@ -37,12 +45,6 @@ public struct MonitorService {
         observedAppInfos.removeValue(forKey: appName)
     }
 
-    public static func openMonitoredApp(appName: String) {
-        if let cachedTargetAppElement = observedAppInfos[appName]?.appElement {
-            AXUIElementPerformAction(cachedTargetAppElement, kAXPressAction as CFString)
-        }
-    }
-
     public static func isMonitoredAppRunning(bundleIdentifier: String) -> Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).isEmpty
     }
@@ -74,20 +76,25 @@ public struct MonitorService {
             dockPID = pid
         }
         guard let pid = pid else {
-            observerStatus.send(false)
+            reportReadStatus(.unavailable)
             return
         }
         if dockObserver == nil {
             attachDockObserver(pid: pid)
-            observerStatus.send(dockObserver != nil)
         }
 
+        var didReadDock = false
         for (name, info) in observedAppInfos {
             if let element = info.appElement {
                 do {
                     let badge = try readAttribute("AXStatusLabel" as CFString, from: element)
+                    didReadDock = true
                     info.onBadgeUpdate(badge as? String)
                     continue
+                } catch DockReadError.permissionRequired {
+                    invalidateAppElements()
+                    reportReadStatus(.permissionRequired)
+                    return
                 } catch {
                     observedAppInfos[name]?.appElement = nil
                 }
@@ -95,13 +102,24 @@ public struct MonitorService {
             do {
                 let element = try findAppElement(appName: name, pid: pid)
                 let badge = try element.flatMap { try readAttribute("AXStatusLabel" as CFString, from: $0) }
+                didReadDock = true
                 observedAppInfos[name]?.appElement = element
                 info.onBadgeUpdate(badge as? String)
+            } catch DockReadError.permissionRequired {
+                invalidateAppElements()
+                reportReadStatus(.permissionRequired)
+                return
             } catch {
-                // The Dock snapshot is incomplete. Keep the displayed count and retry next tick.
+                // The Dock snapshot is incomplete. Retry next tick without requesting broader access.
                 continue
             }
         }
+        reportReadStatus(didReadDock ? .readable : .unavailable)
+    }
+
+    private static func reportReadStatus(_ status: DockReadStatus) {
+        dockReadStatus.send(status)
+        observerStatus.send(status == .readable)
     }
 
     private static func attachDockObserver(pid: pid_t) {
@@ -152,6 +170,8 @@ public struct MonitorService {
             return value
         case .noValue, .attributeUnsupported:
             return nil
+        case .apiDisabled:
+            throw DockReadError.permissionRequired
         default:
             throw DockReadError.unavailable
         }
@@ -159,6 +179,7 @@ public struct MonitorService {
 }
 
 private enum DockReadError: Error {
+    case permissionRequired
     case unavailable
 }
 

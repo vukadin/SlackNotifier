@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Monitor
 
 let defaultIconSize: CGFloat = 20
@@ -26,6 +27,7 @@ class StatusBarController: NSObject {
     private var isDark = false
     private var latestBadgeText = ""
     private let badgeOverlay = BadgeOverlayView()
+    private var dockReadSubscription: AnyCancellable?
     public var statusItem: NSStatusItem!
     public var monitoredApp: MonitoredApp? {
         didSet {
@@ -37,6 +39,24 @@ class StatusBarController: NSObject {
     override init() {
         super.init()
         setupStatusBar()
+        dockReadSubscription = MonitorService.dockReadStatus
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] status in
+                guard let self = self else { return }
+                if status != .readable {
+                    // A missing permission is not an unread count of zero. Keep setup reachable.
+                    self.updateBadgeText(nil, force: true)
+                }
+                switch status {
+                case .readable:
+                    self.statusItem.button?.toolTip = "Slack Notifier — click to open Slack; right-click for options"
+                case .permissionRequired:
+                    self.statusItem.button?.toolTip = "Slack Notifier — Dock badge access needed; right-click to set up"
+                case .unavailable:
+                    self.statusItem.button?.toolTip = "Slack Notifier — Dock badge unavailable; right-click for access help"
+                }
+            }
     }
 
     func setupStatusBar(icon: NSImage? = nil) {
@@ -73,11 +93,11 @@ class StatusBarController: NSObject {
         let isOptionKeyHolding = NSEvent.modifierFlags.contains(.option)
         if isRightClick || isOptionKeyHolding {
             let menu = NSMenu()
-            if !AXIsProcessTrusted() {
-                let permissionItem = menu.addItem(withTitle: "Allow Accessibility Access…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
-                permissionItem.target = self
-                menu.addItem(.separator())
-            }
+            let permissionTitle = MonitorService.dockReadStatus.value == .permissionRequired
+                ? "Set Up Dock Badge Access…" : "Dock Badge Access…"
+            let permissionItem = menu.addItem(withTitle: permissionTitle, action: #selector(showDockAccessHelp), keyEquivalent: "")
+            permissionItem.target = self
+            menu.addItem(.separator())
             let quitItem = menu.addItem(withTitle: "Quit Slack Notifier", action: #selector(quit), keyEquivalent: "q")
             quitItem.target = self
             if let button = statusItem.button {
@@ -90,8 +110,24 @@ class StatusBarController: NSObject {
         }
     }
 
-    @objc private func openAccessibilitySettings() {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    @objc private func showDockAccessHelp() {
+        let alert = NSAlert()
+        alert.messageText = "Read Slack’s Dock badge"
+        let settingsURL: URL
+        if #available(macOS 27.3, *) {
+            alert.informativeText = "Slack Notifier reads the count from Dock, not Slack’s windows. Opening Slack needs no permission.\n\nIn Privacy & Security → System & App Protection Override, add Slack Notifier and choose specific apps. Select Dock (/System/Library/CoreServices/Dock.app) if macOS offers it, with access At Any Time for background badge checks.\n\nDo not choose Bypass System Protections. If Dock cannot be selected or access still fails, leave the broad override off; this macOS version may not support the restriction we need.\n\nPreviously granted broad access must be removed in System Settings before adding restricted access. Badge checks resume automatically when access is available."
+            // Open the documented parent pane instead of relying on an undocumented new pane ID.
+            settingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security")!
+        } else {
+            alert.informativeText = "Slack Notifier uses Accessibility only to read Slack’s badge from Dock. Opening Slack needs no permission.\n\nIn Privacy & Security → Accessibility (called Device Control and Data Access on some versions), enable Slack Notifier. Older macOS versions grant broad Accessibility access and cannot restrict it to Dock. If you prefer not to grant it, you can still click the icon to open Slack, but the unread count will be unavailable.\n\nFull Disk Access, Screen Recording, Input Monitoring, and Automation permissions are not needed. Badge checks resume automatically when access is available."
+            settingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+        }
+        alert.addButton(withTitle: "Open Privacy Settings")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(settingsURL)
+        }
     }
 
     @objc private func quit() {

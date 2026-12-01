@@ -4,6 +4,18 @@ project_root="$(cd "$(dirname "$0")/.." && pwd)"
 build_dir="${TMPDIR:-/tmp}/SlackNotifier-release"
 output_dir="$project_root/dist"
 
+if ! xcodebuild -version >/dev/null 2>&1; then
+    cat >&2 <<'EOF'
+Building Slack Notifier requires a full Xcode installation configured for command-line use.
+Install Xcode from the Mac App Store and open it once to finish setup, then run:
+
+    sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
+
+If Xcode is installed elsewhere, use its path instead. Then rerun this script.
+EOF
+    exit 1
+fi
+
 xcodebuild -project "$project_root/SlackNotifier.xcodeproj" \
     -scheme 'Slack Notifier' -configuration Release \
     -derivedDataPath "$build_dir" CODE_SIGNING_ALLOWED=NO build
